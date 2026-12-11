@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# HackerOS-Manager: wygenerowana dokumentacja i lokalne pakiety hostingu
+output/
+.local/
