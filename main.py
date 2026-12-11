@@ -289,3 +289,7 @@ def discover(repo_paths: list[str], langs: list[str]) -> list[Spec]:
             if slug not in SKIP_PAGES:
                 specs.append(_page_doc(p))
     return specs
+
+
+if __name__ == "__main__":
+    print("HackerOS-Manager uruchomiony poprawnie", flush=True)
