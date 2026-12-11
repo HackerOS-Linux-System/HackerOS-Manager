@@ -1,4 +1,4 @@
-[![bot status](https://sillydev.co.uk/badge/1KQg4SqsbK8j2LI6SjDW7qSv7NfcBOuOuuIo1Yfa.svg)](https://sillydev.co.uk/?ref=badge)
+[![bot status](https://sillydev.co.uk/badge/qCX8A4YCNYxnSMUcOKiSdUgucFlsu5uVvnoSs0sa.svg)](https://sillydev.co.uk/?ref=badge)
 # HackerOS-Manager
 
 Bot, który zamienia źródła strony HackerOS (pliki `.hcs` z repozytorium
