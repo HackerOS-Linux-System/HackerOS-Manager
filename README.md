@@ -1,7 +1,44 @@
-[![bot status](https://sillydev.co.uk/badge/qCX8A4YCNYxnSMUcOKiSdUgucFlsu5uVvnoSs0sa.svg)](https://sillydev.co.uk/?ref=badge)
 # HackerOS-Manager
 
-Bot, który zamienia źródła strony HackerOS (pliki `.hcs` z repozytorium
+Bot Discord + generator dokumentacji HackerOS. Dwie części działają w jednym procesie
+(`python main.py`):
+
+1. **Bot Discord** - wiadomość powitalna na kanale `#hackeros` oraz ogłoszenia o nowych
+   wydaniach na kanale `#announcements` (oba w kategorii `welcome`).
+2. **Generator dokumentacji** - zamienia źródła strony na pliki Markdown w `output/`.
+
+Bez tokena Discorda bot **nie pojawi się online** - działa wtedy tylko generator
+(patrz „Bot Discord" niżej).
+
+## Bot Discord
+
+### Uruchomienie krok po kroku
+
+1. [Discord Developer Portal](https://discord.com/developers/applications) → *New Application* →
+   zakładka **Bot** → *Reset Token* i skopiuj token. Intenty uprzywilejowane **nie są potrzebne**.
+2. Zaproś bota: **OAuth2 → URL Generator**, scope `bot`, uprawnienia: *View Channels*,
+   *Send Messages*, *Embed Links*, *Read Message History*. Otwórz wygenerowany link i wybierz serwer.
+3. Daj botowi dostęp do kanałów `#hackeros` i `#announcements` (jeśli kategoria ma własne uprawnienia).
+4. Wpisz token na serwerze (nie w repozytorium!): skopiuj `.env.example` jako `.env` i ustaw
+   `DISCORD_TOKEN=...` albo wpisz sam token do pliku `.discord_token`. Oba pliki są w `.gitignore`.
+5. Zrestartuj serwer. W logu zobaczysz `Discord: zalogowano jako ...`.
+
+Gdy bot nie znajdzie kanału lub brakuje mu uprawnień, wypisuje w logu dokładnie co (i listę
+kanałów, które widzi), zamiast zawieść po cichu.
+
+### Co robi
+
+- **`#hackeros`** - wiadomość powitalna zbudowana ze źródeł strony: wprowadzenie, edycje,
+  linki do całej dokumentacji. Przy zmianie źródeł bot **edytuje** swoje wiadomości w miejscu.
+- **`#announcements`** - przy nowym wpisie w `releases_t.hcs` publikuje ogłoszenie (wersja, daty,
+  changelog). Na pustym kanale ogłasza tylko najnowsze wydanie, bez zalewania historią.
+  Opcjonalnie pinguje rolę (`DC_ANNOUNCE_ROLE_ID`).
+- Bot **nie trzyma stanu w plikach**: swoje wiadomości rozpoznaje po stopce embeda, więc restart
+  i redeploy niczego nie dublują. Nie usuwa cudzych wiadomości.
+
+## Generator dokumentacji
+
+Zamienia źródła strony HackerOS (pliki `.hcs` z repozytorium
 [HackerOS-Website](https://github.com/HackerOS-Linux-System/HackerOS-Website))
 w dokumentację w formacie Markdown.
 
@@ -13,6 +50,7 @@ zwraca pusty szkielet. Bot czyta więc źródła bezpośrednio z repozytorium:
 | `cmd/pages/**/*.hcs`             | strony dokumentacji (stała `PAGE_BODY`)          |
 | `cmd/data/docs_t.hcs` + `docs_html.hcs` | główna dokumentacja, po jednym pliku na język |
 | `cmd/data/hsharp_sections.hcs`   | dokumentacja języka H#                           |
+| `cmd/data/releases_t.hcs`        | lista wydań (`releases.md`, po jednym pliku na język) |
 
 ## Jak działa
 
@@ -51,5 +89,8 @@ Zmienne środowiskowe (panel hostingu → Startup) lub opcje wiersza poleceń.
 | `HOS_ONCE`          | `--once`      | `0`                                      | jedna synchronizacja i wyjście                   |
 | `HOS_LOCAL_SOURCE`  | `--local`     | puste                                    | lokalna kopia repo zamiast GitHuba               |
 | `HOS_HTTP_TIMEOUT`  | -             | `30`                                     | timeout HTTP w sekundach                         |
+
+Zmienne bota Discord (`DISCORD_TOKEN`, `DC_*`, `HOS_DISCORD_LANG`, `HOS_SITE_URL`) -
+pełna lista w `.env.example`. Wiersz `--once` uruchamia tylko generator (bez Discorda).
 
 Token nigdy nie trafia do repozytorium - ustaw go tylko w panelu.
