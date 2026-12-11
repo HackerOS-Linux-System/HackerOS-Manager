@@ -33,12 +33,13 @@ from typing import Callable
 from bs4 import BeautifulSoup, NavigableString
 from markdownify import MarkdownConverter
 
-CONVERTER_VERSION = "4"  # zmiana wymusza ponowne wygenerowanie wszystkich dokumentów
+CONVERTER_VERSION = "5"  # zmiana wymusza ponowne wygenerowanie wszystkich dokumentów
 
 PAGES_PREFIX = "cmd/pages/"
 DATA_DOCS_T = "cmd/data/docs_t.hcs"
 DATA_DOCS_HTML = "cmd/data/docs_html.hcs"
 DATA_HSHARP = "cmd/data/hsharp_sections.hcs"
+DATA_RELEASES = "cmd/data/releases_t.hcs"
 
 # strony, które nie są dokumentacją albo są budowane z plików danych
 SKIP_PAGES = {
@@ -322,6 +323,44 @@ def _hsharp_doc() -> Spec:
     return Spec("h-sharp/docs", [DATA_HSHARP], build)
 
 
+def _inline(text: str) -> str:
+    return html_to_markdown(text).strip() if "<" in text else text.strip()
+
+
+def parse_releases(hcs: str, lang: str) -> tuple[dict, list[dict]] | None:
+    """releases_t.hcs -> (dane języka, lista wydań [{version, desc, dates, changelog}])."""
+    data = parse_mkobj(hcs).get(lang)
+    if not isinstance(data, dict):
+        return None
+    rel = data.get("releases")
+    if not isinstance(rel, list) or not rel:
+        return None
+    return data, [r for r in rel if isinstance(r, dict) and r.get("version")]
+
+
+def _releases_doc(lang: str) -> Spec:
+    slug = "releases" + ("" if lang == "pl" else f"-{lang}")
+
+    def build(files: dict[str, str]) -> Doc | None:
+        parsed = parse_releases(files[DATA_RELEASES], lang)
+        if not parsed:
+            return None
+        data, releases = parsed
+        title = data.get("pageTitle", "HackerOS - Releases")
+        out = [f"# {title}", ""]
+        for r in releases:
+            out += [f"## {r['version']}", "", _inline(r.get("desc", "")), ""]
+            if r.get("dates"):
+                out += [f"**{data.get('releaseDateLabel', 'Release date')}**", ""]
+                out += [f"- {_inline(d)}" for d in r["dates"]] + [""]
+            if r.get("changelog"):
+                out += [f"**{data.get('changelogLabel', 'Changelog')}**", ""]
+                out += [f"- {_inline(c)}" for c in r["changelog"]] + [""]
+        return Doc(slug, title, "\n".join(out).rstrip() + "\n", [DATA_RELEASES])
+
+    return Spec(slug, [DATA_RELEASES], build)
+
+
 def discover(repo_paths: list[str], langs: list[str]) -> list[Spec]:
     """Z listy plików repo (drzewo GitHuba) tworzy listę dokumentów do wygenerowania."""
     paths = set(repo_paths)
@@ -331,6 +370,8 @@ def discover(repo_paths: list[str], langs: list[str]) -> list[Spec]:
         specs += [_docs_main(l) for l in langs]
     if DATA_HSHARP in paths:
         specs.append(_hsharp_doc())
+    if DATA_RELEASES in paths:
+        specs += [_releases_doc(l) for l in langs]
 
     for p in sorted(paths):
         if p.startswith(PAGES_PREFIX) and p.endswith(".hcs"):
@@ -678,6 +719,38 @@ def make_source(cfg: Config):
 
 # ───────────────────────── uruchomienie ─────────────────────────
 
+def load_dotenv() -> None:
+    """Wczytuje KLUCZ=wartość z pliku .env (obok main.py lub w katalogu roboczym).
+    Nie nadpisuje zmiennych ustawionych w panelu. Plik .env jest poza gitem."""
+    for base in {Path(__file__).resolve().parent, Path.cwd()}:
+        try:
+            lines = (base / ".env").read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip().removeprefix("export ").strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+
+
+def discord_token() -> str:
+    """DISCORD_TOKEN ze zmiennej środowiskowej lub z pliku .discord_token."""
+    token = os.environ.get("DISCORD_TOKEN", "").strip()
+    if token:
+        return token
+    for base in (Path(__file__).resolve().parent, Path.cwd()):
+        try:
+            return (base / ".discord_token").read_text(encoding="utf-8").split()[0]
+        except (OSError, IndexError):
+            continue
+    return ""
+
+
 def parse_args(argv: list[str] | None) -> Config:
     cfg = Config.from_env()
     ap = argparse.ArgumentParser(description="HackerOS-Manager: dokumentacja HackerOS (.hcs) -> Markdown")
@@ -702,11 +775,24 @@ def parse_args(argv: list[str] | None) -> Config:
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_dotenv()
     cfg = parse_args(argv)
     log("HackerOS-Manager uruchomiony poprawnie")
     log(f"źródło: {'lokalnie ' + cfg.local if cfg.local else cfg.repo + '@' + cfg.branch}"
         f" · wyjście: {cfg.output} · co {cfg.interval}s"
         f"{' · z tokenem GitHub' if cfg.token else ''}")
+
+    token = discord_token()
+    if token and not cfg.once:
+        try:
+            import discord_bot
+        except ImportError as e:
+            log(f"BŁĄD: brak biblioteki discord.py ({e}) - uruchamiam tylko synchronizację dokumentacji")
+        else:
+            return discord_bot.run(sys.modules[__name__], cfg, token)
+    elif not token:
+        log("Brak DISCORD_TOKEN (zmienna, .env lub plik .discord_token) - bot Discord NIE jest uruchomiony, "
+            "działa tylko synchronizacja dokumentacji")
 
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
