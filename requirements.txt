@@ -1,2 +1,2 @@
-beautifulsoup4
-markdownify
+beautifulsoup4>=4.12
+markdownify>=1.0
