@@ -11,16 +11,29 @@ zwykły scraping opublikowanego HTML-a zwraca pusty szkielet. Dlatego bot czyta
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
+import io
 import json
+import os
 import re
+import signal
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Callable
 
 from bs4 import BeautifulSoup, NavigableString
 from markdownify import MarkdownConverter
 
-CONVERTER_VERSION = "3"  # zmiana wymusza ponowne wygenerowanie wszystkich dokumentów
+CONVERTER_VERSION = "4"  # zmiana wymusza ponowne wygenerowanie wszystkich dokumentów
 
 PAGES_PREFIX = "cmd/pages/"
 DATA_DOCS_T = "cmd/data/docs_t.hcs"
@@ -120,11 +133,45 @@ _TITLE_RE = re.compile(r'boot_begin\(\s*"[^"]*"\s*,\s*"((?:[^"\\]|\\.)*)"')
 _END_LITERAL_RE = re.compile(r'^\s*end (".*")\s*$', re.M)
 
 
-def _literal(lit: str) -> str | None:
+_STR_TOKEN_RE = re.compile(r'"(?:[^"\\]|\\.)*"', re.S)
+_SIMPLE_ESC = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\", "/": "/",
+               "b": "\b", "f": "\f", "0": "\0"}
+
+
+def _unescape(lit: str) -> str:
+    """Dekoduje jeden literał \"...\"; nieznane sekwencje (np. \\<) zostają bez zmian."""
     try:
-        return json.loads(lit)       # w .hcs używane są tylko \" \n \\
+        return json.loads(lit)
     except json.JSONDecodeError:
+        pass
+    body = lit[1:-1]
+    out, i = [], 0
+    while i < len(body):
+        ch = body[i]
+        if ch == "\\" and i + 1 < len(body):
+            nxt = body[i + 1]
+            if nxt == "u" and re.fullmatch(r"[0-9a-fA-F]{4}", body[i + 2:i + 6]):
+                out.append(chr(int(body[i + 2:i + 6], 16)))
+                i += 6
+                continue
+            out.append(_SIMPLE_ESC.get(nxt, "\\" + nxt))
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _literal(lit: str) -> str | None:
+    """Literał napisowy z .hcs, także sklejany operatorem `+` (\"a\" + \"b\")."""
+    lit = lit.strip()
+    tokens = _STR_TOKEN_RE.findall(lit)
+    if not tokens:
         return None
+    # poza literałami mogą być wyłącznie plusy i białe znaki
+    if _STR_TOKEN_RE.sub("", lit).replace("+", "").strip():
+        return None
+    return "".join(_unescape(t) for t in tokens)
 
 
 def extract_page_body(hcs: str) -> str | None:
@@ -225,13 +272,15 @@ def _docs_main(lang: str) -> Spec:
 
     def build(files: dict[str, str]) -> Doc | None:
         data = parse_mkobj(files[DATA_DOCS_T]).get(lang)
-        if not data:
+        if not isinstance(data, dict):
             return None
-        content = data["content"]
+        content = data.get("content")
+        if not isinstance(content, dict):       # np. fr/es/it/...: strona używa wtedy angielskiego
+            return None
         fns = _split_functions(files[DATA_DOCS_HTML])
 
         def fragment(fn: str) -> str:
-            lits = [_literal(m.group(1)) or "" for m in _END_LITERAL_RE.finditer(fns[fn])]
+            lits = [_literal(m.group(1)) or "" for m in _END_LITERAL_RE.finditer(fns.get(fn, ""))]
             # w docs_html.hcs kolejność: [en, pl]; inne języki używają wersji angielskiej
             return (lits[1] if lang == "pl" and len(lits) > 1 else lits[0]) if lits else ""
 
@@ -291,5 +340,402 @@ def discover(repo_paths: list[str], langs: list[str]) -> list[Spec]:
     return specs
 
 
+# ───────────────────────── konfiguracja i logi ─────────────────────────
+
+DEFAULT_REPO = "HackerOS-Linux-System/HackerOS-Website"
+DEFAULT_LANGS = "pl,en,de,fr,es,it,ru,uk,zh,ja"   # języki bez treści w docs_t.hcs są pomijane
+USER_AGENT = "HackerOS-Manager/1.0 (+https://github.com/HackerOS-Linux-System)"
+MANIFEST_NAME = "manifest.json"
+
+
+def log(msg: str) -> None:
+    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+@dataclass
+class Config:
+    repo: str = DEFAULT_REPO
+    branch: str = "main"
+    token: str = ""
+    output: Path = Path("output")
+    langs: list[str] = field(default_factory=lambda: DEFAULT_LANGS.split(","))
+    interval: int = 3600          # sekundy między synchronizacjami
+    once: bool = False            # jedna synchronizacja i wyjście
+    force: bool = False           # ignoruj sygnatury, wygeneruj wszystko od nowa
+    local: str = ""               # ścieżka do lokalnej kopii repo (zamiast GitHuba)
+    timeout: int = 30
+
+    @classmethod
+    def from_env(cls) -> "Config":
+        env = os.environ.get
+        return cls(
+            repo=env("HOS_REPO", DEFAULT_REPO),
+            branch=env("HOS_BRANCH", "main"),
+            token=env("GITHUB_TOKEN", ""),
+            output=Path(env("HOS_OUTPUT_DIR", "output")),
+            langs=[x.strip() for x in env("HOS_LANGS", DEFAULT_LANGS).split(",") if x.strip()],
+            interval=max(60, _env_int("HOS_INTERVAL", 3600)),
+            once=env("HOS_ONCE", "0").lower() in {"1", "true", "yes"},
+            local=env("HOS_LOCAL_SOURCE", ""),
+            timeout=max(5, _env_int("HOS_HTTP_TIMEOUT", 30)),
+        )
+
+
+# ───────────────────────── źródła plików ─────────────────────────
+
+class NotModified(Exception):
+    """GitHub zwrócił 304 - drzewo repozytorium bez zmian od ostatniego razu."""
+
+
+class HttpError(Exception):
+    def __init__(self, status: int, url: str, detail: str = ""):
+        super().__init__(f"HTTP {status} {url} {detail}".strip())
+        self.status = status
+
+
+def git_blob_sha(data: bytes) -> str:
+    """SHA bloba tak, jak liczy go git (zgodne z polem `sha` w API GitHuba)."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _decode(data: bytes) -> str:
+    return data.decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
+
+
+def _http_get(url: str, headers: dict[str, str] | None = None,
+              timeout: int = 30, retries: int = 3) -> tuple[int, dict[str, str], bytes]:
+    last: HttpError | None = None
+    for attempt in range(retries):
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, dict(r.headers), r.read()
+        except urllib.error.HTTPError as e:
+            if e.code == 304:
+                return 304, dict(e.headers), b""
+            last = HttpError(e.code, url)
+            if e.code < 500:                  # 4xx (w tym limit API) - ponawianie nic nie da
+                raise last from e
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last = HttpError(0, url, str(e))
+        time.sleep(2 ** attempt)
+    assert last is not None
+    raise last
+
+
+def _wanted(path: str) -> bool:
+    return path.startswith("cmd/") and path.endswith(".hcs")
+
+
+class LocalSource:
+    """Lokalna kopia repozytorium (do testów lub pracy offline)."""
+
+    def __init__(self, root: str):
+        self.root = Path(root)
+        self.etag: str | None = None
+        self.label = f"local:{self.root}"
+
+    def tree(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for p in sorted((self.root / "cmd").rglob("*.hcs")):
+            rel = p.relative_to(self.root).as_posix()
+            out[rel] = git_blob_sha(p.read_bytes())
+        if not out:
+            raise RuntimeError(f"brak plików cmd/**/*.hcs w {self.root}")
+        return out
+
+    def read(self, path: str) -> str:
+        return _decode((self.root / path).read_bytes())
+
+
+class GitHubSource:
+    """Drzewo przez API GitHuba (z ETag), a gdy API jest niedostępne lub ma
+    wyczerpany limit - fallback na archiwum zip z codeload.github.com."""
+
+    def __init__(self, repo: str, branch: str, token: str, timeout: int, etag: str | None):
+        self.repo, self.branch, self.token, self.timeout = repo, branch, token, timeout
+        self.etag_in = etag
+        self.etag: str | None = None
+        self.label = f"{repo}@{branch}"
+        self._zip: dict[str, bytes] | None = None
+
+    def _api_headers(self) -> dict[str, str]:
+        h = {"Accept": "application/vnd.github+json"}
+        if self.token:
+            h["Authorization"] = f"Bearer {self.token}"
+        return h
+
+    def tree(self) -> dict[str, str]:
+        try:
+            return self._tree_api()
+        except NotModified:
+            raise
+        except (HttpError, ValueError, KeyError) as e:
+            log(f"API GitHuba niedostępne ({e}) - pobieram archiwum zip")
+            return self._tree_zip()
+
+    def _tree_api(self) -> dict[str, str]:
+        url = f"https://api.github.com/repos/{self.repo}/git/trees/{urllib.parse.quote(self.branch)}?recursive=1"
+        headers = self._api_headers()
+        if self.etag_in:
+            headers["If-None-Match"] = self.etag_in
+        status, hdrs, body = _http_get(url, headers, self.timeout)
+        if status == 304:
+            raise NotModified()
+        data = json.loads(body)
+        if data.get("truncated"):
+            raise ValueError("drzewo obcięte przez API")
+        self.etag = next((v for k, v in hdrs.items() if k.lower() == "etag"), None)
+        return {e["path"]: e["sha"] for e in data["tree"]
+                if e.get("type") == "blob" and _wanted(e["path"])}
+
+    def _tree_zip(self) -> dict[str, str]:
+        url = f"https://codeload.github.com/{self.repo}/zip/refs/heads/{urllib.parse.quote(self.branch)}"
+        _, _, body = _http_get(url, timeout=max(self.timeout, 120))
+        files: dict[str, bytes] = {}
+        with zipfile.ZipFile(io.BytesIO(body)) as zf:
+            for name in zf.namelist():
+                rel = name.split("/", 1)[1] if "/" in name else name   # zdejmij katalog główny
+                if _wanted(rel):
+                    files[rel] = zf.read(name)
+        if not files:
+            raise RuntimeError("archiwum nie zawiera plików cmd/**/*.hcs")
+        self._zip = files
+        self.etag = None
+        return {p: git_blob_sha(b) for p, b in files.items()}
+
+    def read(self, path: str) -> str:
+        if self._zip is not None:
+            return _decode(self._zip[path])
+        url = f"https://raw.githubusercontent.com/{self.repo}/{urllib.parse.quote(self.branch)}/{urllib.parse.quote(path)}"
+        _, _, body = _http_get(url, timeout=self.timeout)
+        return _decode(body)
+
+
+# ───────────────────────── zapis wyników ─────────────────────────
+
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8", newline="\n")
+    os.replace(tmp, path)
+
+
+def _doc_path(out: Path, slug: str) -> Path:
+    root = out.resolve()
+    p = (root / f"{slug}.md").resolve()
+    if root not in p.parents:
+        raise ValueError(f"niebezpieczny slug: {slug!r}")
+    return p
+
+
+def _prune_empty_dirs(out: Path, start: Path) -> None:
+    root = out.resolve()
+    d = start.parent
+    while d != root and root in d.parents:
+        try:
+            d.rmdir()
+        except OSError:
+            break
+        d = d.parent
+
+
+def load_manifest(out: Path) -> dict:
+    try:
+        data = json.loads((out / MANIFEST_NAME).read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("docs"), dict):
+            return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {"version": 1, "docs": {}}
+
+
+def render_index(docs: dict[str, dict], label: str) -> str:
+    groups: dict[str, list[tuple[str, dict]]] = {}
+    for slug, meta in sorted(docs.items()):
+        groups.setdefault(slug.split("/", 1)[0] if "/" in slug else "", []).append((slug, meta))
+    lines = ["# HackerOS — dokumentacja (Markdown)", "",
+             f"Źródło: `{label}` · dokumentów: {len(docs)}", ""]
+    for group in sorted(groups, key=lambda g: (g != "", g)):
+        lines += [f"## {group or 'Główne'}", ""]
+        for slug, meta in groups[group]:
+            lines.append(f"- [{meta.get('title') or slug}]({urllib.parse.quote(slug)}.md)")
+        lines.append("")
+    return "\n".join(lines)
+
+
+# ───────────────────────── synchronizacja ─────────────────────────
+
+@dataclass
+class Stats:
+    added: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    removed: int = 0
+    skipped: int = 0     # brak treści (stuby, brak tłumaczenia)
+    errors: int = 0
+    not_modified: bool = False
+
+    def __str__(self) -> str:
+        if self.not_modified:
+            return "repozytorium bez zmian (ETag 304)"
+        return (f"nowe: {self.added}, zaktualizowane: {self.updated}, bez zmian: {self.unchanged}, "
+                f"usunięte: {self.removed}, pominięte: {self.skipped}, błędy: {self.errors}")
+
+
+def sync(source, cfg: Config) -> Stats:
+    out = cfg.output
+    manifest = load_manifest(out)
+    old_docs: dict[str, dict] = manifest["docs"]
+    stats = Stats()
+
+    # szybka ścieżka: to samo drzewo, te same języki i ta sama wersja konwertera
+    same_setup = (manifest.get("langs") == cfg.langs
+                  and manifest.get("converter") == CONVERTER_VERSION
+                  and manifest.get("source") == source.label)
+    if isinstance(source, GitHubSource) and same_setup and not cfg.force:
+        source.etag_in = manifest.get("tree_etag")
+    elif isinstance(source, GitHubSource):
+        source.etag_in = None
+
+    try:
+        shas = source.tree()
+    except NotModified:
+        stats.not_modified = True
+        return stats
+
+    specs = discover(list(shas), cfg.langs)
+    cache: dict[str, str] = {}
+    new_docs: dict[str, dict] = {}
+    changed = False
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    for spec in specs:
+        sig = spec.signature(shas)
+        prev = old_docs.get(spec.slug)
+        try:
+            target = _doc_path(out, spec.slug)
+            if prev and prev.get("signature") == sig and target.exists() and not cfg.force:
+                new_docs[spec.slug] = prev
+                stats.unchanged += 1
+                continue
+            for dep in spec.deps:
+                if dep not in cache:
+                    cache[dep] = source.read(dep)
+            doc = spec.build({d: cache[d] for d in spec.deps})
+        except Exception as e:                      # jeden zły dokument nie zatrzymuje reszty
+            stats.errors += 1
+            log(f"BŁĄD {spec.slug}: {type(e).__name__}: {e}")
+            if prev:
+                new_docs[spec.slug] = prev          # zachowaj poprzednią wersję
+            continue
+        if doc is None:
+            stats.skipped += 1
+            continue
+        _atomic_write(target, doc.markdown)
+        new_docs[spec.slug] = {"title": doc.title, "signature": sig,
+                               "chars": len(doc.markdown), "updated": now}
+        stats.updated += 1 if prev else 0
+        stats.added += 0 if prev else 1
+        changed = True
+        log(f"{'zaktualizowano' if prev else 'dodano'}: {spec.slug}.md ({len(doc.markdown)} zn.)")
+
+    # dokumenty, których już nie ma w źródle (usunięta strona / stub / język)
+    for slug in set(old_docs) - set(new_docs):
+        try:
+            p = _doc_path(out, slug)
+            p.unlink(missing_ok=True)
+            _prune_empty_dirs(out, p)
+        except (OSError, ValueError) as e:
+            log(f"nie udało się usunąć {slug}: {e}")
+            continue
+        stats.removed += 1
+        changed = True
+        log(f"usunięto: {slug}.md")
+
+    manifest.update({"version": 1, "converter": CONVERTER_VERSION, "source": source.label,
+                     "langs": cfg.langs, "tree_etag": source.etag, "docs": new_docs})
+    if changed or not (out / "index.md").exists():
+        manifest["updated"] = now
+        _atomic_write(out / "index.md", render_index(new_docs, source.label))
+    _atomic_write(out / MANIFEST_NAME, json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    return stats
+
+
+def make_source(cfg: Config):
+    if cfg.local:
+        return LocalSource(cfg.local)
+    etag = load_manifest(cfg.output).get("tree_etag")
+    return GitHubSource(cfg.repo, cfg.branch, cfg.token, cfg.timeout, etag)
+
+
+# ───────────────────────── uruchomienie ─────────────────────────
+
+def parse_args(argv: list[str] | None) -> Config:
+    cfg = Config.from_env()
+    ap = argparse.ArgumentParser(description="HackerOS-Manager: dokumentacja HackerOS (.hcs) -> Markdown")
+    ap.add_argument("--once", action="store_true", help="jedna synchronizacja i wyjście")
+    ap.add_argument("--force", action="store_true", help="wygeneruj wszystkie dokumenty od nowa")
+    ap.add_argument("--local", metavar="DIR", help="użyj lokalnej kopii repo zamiast GitHuba")
+    ap.add_argument("--output", metavar="DIR", help="katalog wyjściowy (domyślnie: output)")
+    ap.add_argument("--repo", help=f"repozytorium GitHub (domyślnie: {DEFAULT_REPO})")
+    ap.add_argument("--branch", help="gałąź (domyślnie: main)")
+    ap.add_argument("--interval", type=int, help="sekundy między synchronizacjami (min. 60)")
+    ap.add_argument("--langs", help=f"języki, po przecinku (domyślnie: {DEFAULT_LANGS})")
+    a = ap.parse_args(argv)
+    if a.once: cfg.once = True
+    if a.force: cfg.force = True
+    if a.local: cfg.local = a.local
+    if a.output: cfg.output = Path(a.output)
+    if a.repo: cfg.repo = a.repo
+    if a.branch: cfg.branch = a.branch
+    if a.interval: cfg.interval = max(60, a.interval)
+    if a.langs: cfg.langs = [x.strip() for x in a.langs.split(",") if x.strip()]
+    return cfg
+
+
+def main(argv: list[str] | None = None) -> int:
+    cfg = parse_args(argv)
+    log("HackerOS-Manager uruchomiony poprawnie")
+    log(f"źródło: {'lokalnie ' + cfg.local if cfg.local else cfg.repo + '@' + cfg.branch}"
+        f" · wyjście: {cfg.output} · co {cfg.interval}s"
+        f"{' · z tokenem GitHub' if cfg.token else ''}")
+
+    stop = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, lambda *_: stop.set())
+        except (ValueError, OSError):
+            pass
+
+    exit_code = 0
+    while not stop.is_set():
+        ok = True
+        try:
+            stats = sync(make_source(cfg), cfg)
+            log(f"synchronizacja zakończona: {stats}")
+            ok = stats.errors == 0
+        except Exception as e:
+            ok = False
+            log(f"BŁĄD synchronizacji: {type(e).__name__}: {e}")
+        cfg.force = False                      # --force dotyczy tylko pierwszego przebiegu
+        if cfg.once:
+            exit_code = 0 if ok else 1
+            break
+        wait = cfg.interval if ok else min(cfg.interval, 600)   # po błędzie próbuj szybciej
+        log(f"następna synchronizacja za {wait}s")
+        stop.wait(wait)
+
+    log("zatrzymano")
+    return exit_code
+
+
 if __name__ == "__main__":
-    print("HackerOS-Manager uruchomiony poprawnie", flush=True)
+    sys.exit(main())
