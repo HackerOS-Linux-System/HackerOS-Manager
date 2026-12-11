@@ -225,3 +225,5 @@ __marimo__/
 # HackerOS-Manager: wygenerowana dokumentacja i lokalne pakiety hostingu
 output/
 .local/
+.env
+.discord_token
