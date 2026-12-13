@@ -1,17 +1,3 @@
-"""Bot Discord HackerOS-Manager.
-
-Robi dwie rzeczy na serwerze (kategoria `welcome`):
-
-  * kanał `hackeros`      - wiadomość powitalna: czym jest HackerOS, edycje i linki do
-                            dokumentacji (budowane ze źródeł strony, aktualizowane w miejscu),
-  * kanał `announcements` - ogłoszenia o nowych wydaniach (nowy wpis w releases_t.hcs).
-
-Bot NIE trzyma stanu w plikach (redeploy może czyścić dysk). Własne wiadomości
-rozpoznaje po stopce embeda i na tej podstawie edytuje powitanie oraz ustala,
-które wydania zostały już ogłoszone - dzięki temu restart niczego nie dubluje.
-
-Moduł dostaje `core` (czyli main.py) jako argument, żeby nie ładować go drugi raz.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -27,11 +13,15 @@ from dataclasses import dataclass
 
 import discord
 
-BRAND_COLOR = 0x4A9EFF                      # akcent strony HackerOS
-MARK = "HackerOS-Manager"
+from dc_common import (BRAND_COLOR, HISTORY_LIMIT, MARK, chunk_lines, clip, find_channel,  # noqa: F401
+                       missing_permissions, norm)
+from manager_logs import LogMirror
+from partnerships import PartnershipService, PanelView, TicketView
+from rules import ensure_rules
+from stats import StatsService, compute_values
+
 RELEASE_MARK = f"{MARK} · release"
 WELCOME_RE = re.compile(rf"{re.escape(MARK)} · welcome (\d+)/(\d+) · ([0-9a-f]{{6}})")
-HISTORY_LIMIT = 100
 EMBED_TOTAL_LIMIT = 5800                    # twardy limit Discorda to 6000 znaków na wiadomość
 
 LABELS = {
@@ -85,6 +75,24 @@ class DiscordConfig:
     lang: str = "pl"
     site_url: str = "https://hackeros-linux-system.github.io/HackerOS-Website"
     check_interval: int = 900           # co ile sekund sprawdzać wydania i powitanie
+    # regulamin (kategoria `welcome`)
+    rules_channel: str = "rules"
+    rules_channel_id: int = 0
+    # statystyki: kanały głosowe w kategorii `information`
+    info_category: str = "information"
+    stats_interval: int = 600           # sekundy; Discord limituje zmiany nazw kanałów (2 / 10 min)
+    # partnerstwa
+    partner_category: str = "place for partnerships"
+    partner_create_channel: str = "create-partnership"
+    partner_req_channel: str = "partnership-requirements"
+    partner_create_channel_id: int = 0
+    partner_req_channel_id: int = 0
+    partner_role: str = "Partnerships Manager"
+    partner_role_id: int = 0
+    # logi bota (prywatny kanał administracji)
+    log_category: str = "administration room"
+    log_channel: str = "manager-logs"
+    log_channel_id: int = 0
 
     @classmethod
     def from_env(cls) -> "DiscordConfig":
@@ -100,74 +108,27 @@ class DiscordConfig:
             lang=env("HOS_DISCORD_LANG", "pl"),
             site_url=env("HOS_SITE_URL", cls.site_url).rstrip("/"),
             check_interval=max(60, _int("DC_INTERVAL") or 900),
+            rules_channel=env("DC_RULES_CHANNEL", "rules"),
+            rules_channel_id=_int("DC_RULES_CHANNEL_ID"),
+            info_category=env("DC_INFO_CATEGORY", "information"),
+            stats_interval=max(300, _int("DC_STATS_INTERVAL") or 600),
+            partner_category=env("DC_PARTNER_CATEGORY", "place for partnerships"),
+            partner_create_channel=env("DC_PARTNER_CREATE_CHANNEL", "create-partnership"),
+            partner_req_channel=env("DC_PARTNER_REQ_CHANNEL", "partnership-requirements"),
+            partner_create_channel_id=_int("DC_PARTNER_CREATE_CHANNEL_ID"),
+            partner_req_channel_id=_int("DC_PARTNER_REQ_CHANNEL_ID"),
+            partner_role=env("DC_PARTNER_ROLE", "Partnerships Manager"),
+            partner_role_id=_int("DC_PARTNER_ROLE_ID"),
+            log_category=env("DC_LOG_CATEGORY", "administration room"),
+            log_channel=env("DC_LOG_CHANNEL", "manager-logs"),
+            log_channel_id=_int("DC_LOG_CHANNEL_ID"),
         )
 
 
 # ───────────────────────── pomocnicze ─────────────────────────
 
-def norm(text: str) -> str:
-    """'📢｜Announcements' -> 'announcements' (do dopasowania nazw z ozdobnikami)."""
-    return re.sub(r"[^a-z0-9]+", "", text.casefold())
-
-
-def clip(text: str, n: int) -> str:
-    text = text.strip()
-    if len(text) <= n:
-        return text
-    cut = text[: n - 1]
-    i = max(cut.rfind("\n"), cut.rfind(" "))
-    if i > n * 0.6:
-        cut = cut[:i]
-    return cut.rstrip() + "…"
-
-
-def chunk_lines(lines: list[str], limit: int) -> list[str]:
-    chunks, cur = [], ""
-    for line in lines:
-        line = clip(line, limit)
-        if cur and len(cur) + 1 + len(line) > limit:
-            chunks.append(cur)
-            cur = line
-        else:
-            cur = f"{cur}\n{line}" if cur else line
-    if cur:
-        chunks.append(cur)
-    return chunks
-
-
 def labels(lang: str) -> dict[str, str]:
     return LABELS.get(lang, LABELS["en"])
-
-
-def find_channel(guild: discord.Guild, category: str, name: str, channel_id: int = 0,
-                 log=print) -> discord.TextChannel | None:
-    """Kanał po ID albo po nazwie w kategorii (odporne na emoji i ozdobniki w nazwach)."""
-    if channel_id:
-        ch = guild.get_channel(channel_id)
-        return ch if isinstance(ch, discord.TextChannel) else None
-    want, cat = norm(name), norm(category)
-
-    def in_cat(c: discord.TextChannel) -> bool:
-        return c.category is not None and cat in norm(c.category.name)
-
-    chans = list(guild.text_channels)
-    for pred in (lambda c: norm(c.name) == want and in_cat(c),
-                 lambda c: want in norm(c.name) and in_cat(c)):
-        for c in chans:
-            if pred(c):
-                return c
-    for c in chans:                                   # ostatnia deska ratunku: sama nazwa
-        if norm(c.name) == want:
-            log(f"[{guild.name}] kanał #{c.name} jest poza kategorią '{category}' - używam go mimo to")
-            return c
-    return None
-
-
-def missing_permissions(channel: discord.TextChannel, me: discord.Member) -> list[str]:
-    p = channel.permissions_for(me)
-    need = {"view_channel": p.view_channel, "send_messages": p.send_messages,
-            "embed_links": p.embed_links, "read_message_history": p.read_message_history}
-    return [k for k, ok in need.items() if not ok]
 
 
 def embed_digest(embeds: list[discord.Embed]) -> str:
@@ -265,6 +226,21 @@ def build_releases(core, rel_hcs: str, dcfg: DiscordConfig) -> list[tuple[str, d
     return out
 
 
+def build_facts(core, docs_hcs: str, manifest_docs: dict, releases: list[tuple[str, discord.Embed]],
+                dcfg: DiscordConfig) -> dict:
+    """Fakty o systemie do kanałów statystyk: najnowsze wydanie, liczba edycji i stron dokumentacji."""
+    facts: dict = {"docs": len(manifest_docs or {})}
+    if releases:
+        facts["release"] = releases[0][0]
+    try:
+        _, data = pick_lang(core.parse_mkobj(docs_hcs), dcfg.lang, "content")
+        ed = (data.get("content") or {}).get("editions") or {}
+        facts["editions"] = sum(1 for key in EDITION_NAMES if isinstance(ed.get(key), str))
+    except Exception:                                             # noqa: BLE001  (brak edycji nie psuje reszty)
+        pass
+    return facts
+
+
 # ───────────────────────── operacje na kanałach ─────────────────────────
 
 async def ensure_welcome(channel: discord.TextChannel, me: discord.abc.Snowflake,
@@ -348,18 +324,85 @@ async def announce_releases(channel: discord.TextChannel, me: discord.abc.Snowfl
 # ───────────────────────── klient ─────────────────────────
 
 class Manager(discord.Client):
-    def __init__(self, core, cfg, dcfg: DiscordConfig):
+    LOG_FLUSH_EVERY = 5                 # sekundy między wysyłkami logów do #manager-logs
+
+    def __init__(self, core, cfg, dcfg: DiscordConfig, mirror: LogMirror):
         super().__init__(intents=discord.Intents.default(), activity=discord.Game("HackerOS"))
-        self.core, self.cfg, self.dcfg = core, cfg, dcfg
-        self.log = core.log
+        self.core, self.cfg, self.dcfg, self.mirror = core, cfg, dcfg, mirror
+        self.log = mirror.log                                     # konsola + #manager-logs
+        self.partners = PartnershipService(self, dcfg, self.log, self.mirror.quiet)
         self._runner: asyncio.Task | None = None
+        self._log_task: asyncio.Task | None = None
+        self._stats_task: asyncio.Task | None = None
+        self.stats = StatsService(dcfg, self.log, self.mirror.quiet)
+        self.facts: dict | None = None                            # wypełniane w _loop (fakty o systemie)
+        self._warned: set[tuple] = set()
 
     async def setup_hook(self) -> None:
+        # widoki trwałe: przyciski działają także na wiadomościach sprzed restartu
+        self.add_view(PanelView(self.partners))
+        self.add_view(TicketView(self.partners))
         self._runner = asyncio.create_task(self._loop())
+        self._log_task = asyncio.create_task(self._log_loop())
+        self._stats_task = asyncio.create_task(self._stats_loop())
 
     async def on_ready(self) -> None:
         names = ", ".join(g.name for g in self.guilds) or "(brak serwerów - zaproś bota!)"
         self.log(f"Discord: zalogowano jako {self.user} · serwery: {names}")
+
+    async def close(self) -> None:
+        if self.is_closed():
+            return
+        self.log("Discord: bot się zatrzymuje")
+        try:
+            await self._flush_logs()                              # ostatnie linie przed rozłączeniem
+        except Exception as e:                                    # noqa: BLE001
+            self.mirror.quiet(f"manager-logs: nie udało się wysłać końcowych logów: {e}")
+        await super().close()
+
+    # ----- logi w kanale -----
+
+    def _guilds(self):
+        return [g for g in self.guilds if not self.dcfg.guild_id or g.id == self.dcfg.guild_id]
+
+    def _log_channels(self) -> list[discord.TextChannel]:
+        d, out = self.dcfg, []
+        for g in self._guilds():
+            ch = find_channel(g, d.log_category, d.log_channel, d.log_channel_id, self.mirror.quiet)
+            key = (g.id, "logs")
+            if ch is None:
+                if key not in self._warned:
+                    self._warned.add(key)
+                    self.mirror.quiet(f"[{g.name}] nie znaleziono kanału logów '{d.log_channel}' w kategorii "
+                                      f"'{d.log_category}' - logi czekają w buforze (tylko konsola)")
+                continue
+            miss = missing_permissions(ch, g.me, ("view_channel", "send_messages"))
+            if miss:
+                if (g.id, "logs-perm") not in self._warned:
+                    self._warned.add((g.id, "logs-perm"))
+                    self.mirror.quiet(f"[{g.name}] #{ch.name}: brak uprawnień: {', '.join(miss)} (logi tylko w konsoli)")
+                continue
+            self._warned.discard(key)
+            self._warned.discard((g.id, "logs-perm"))
+            out.append(ch)
+        return out
+
+    async def _flush_logs(self) -> None:
+        if self.mirror.pending():
+            await self.mirror.flush(self._log_channels())
+
+    async def _log_loop(self) -> None:
+        await self.wait_until_ready()
+        while not self.is_closed():
+            try:
+                await self._flush_logs()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:                                # noqa: BLE001
+                self.mirror.quiet(f"manager-logs: błąd wysyłki logów: {type(e).__name__}: {e}")
+            await asyncio.sleep(self.LOG_FLUSH_EVERY)
+
+    # ----- dokumentacja i główna pętla -----
 
     def _sync_docs(self) -> None:
         try:
@@ -371,8 +414,9 @@ class Manager(discord.Client):
         src = self.core.make_source(self.cfg)
         docs_hcs, rel_hcs = src.read(self.core.DATA_DOCS_T), src.read(self.core.DATA_RELEASES)
         manifest = self.core.load_manifest(self.cfg.output).get("docs", {})
-        return (build_welcome(self.core, docs_hcs, manifest, self.dcfg),
-                build_releases(self.core, rel_hcs, self.dcfg))
+        releases = build_releases(self.core, rel_hcs, self.dcfg)
+        return (build_welcome(self.core, docs_hcs, manifest, self.dcfg), releases,
+                build_facts(self.core, docs_hcs, manifest, releases, self.dcfg))
 
     async def _loop(self) -> None:
         await self.wait_until_ready()
@@ -382,10 +426,8 @@ class Manager(discord.Client):
                 if not last_sync or time.monotonic() - last_sync >= self.cfg.interval:
                     await asyncio.to_thread(self._sync_docs)
                     last_sync = time.monotonic()
-                pages, releases = await asyncio.to_thread(self._load)
-                for guild in self.guilds:
-                    if self.dcfg.guild_id and guild.id != self.dcfg.guild_id:
-                        continue
+                pages, releases, self.facts = await asyncio.to_thread(self._load)
+                for guild in self._guilds():
                     await self._process(guild, pages, releases)
             except asyncio.CancelledError:
                 raise
@@ -393,42 +435,116 @@ class Manager(discord.Client):
                 self.log(f"BŁĄD cyklu: {type(e).__name__}: {e}")
             await asyncio.sleep(self.dcfg.check_interval)
 
+    # ----- statystyki (kanały głosowe) -----
+
+    async def _stats_loop(self) -> None:
+        await self.wait_until_ready()
+        await asyncio.sleep(20)                                   # daj pierwszemu cyklowi wczytać fakty o systemie
+        while not self.is_closed():
+            for guild in self._guilds():
+                try:
+                    await self._update_stats(guild)
+                except asyncio.CancelledError:
+                    raise
+                except (LookupError, PermissionError) as e:       # konfiguracja: ostrzeż raz, nie co cykl
+                    self._warn_once((guild.id, "stats"), f"[{guild.name}] statystyki pominięte: {e}")
+                except Exception as e:                            # noqa: BLE001
+                    self.log(f"[{guild.name}] BŁĄD statystyk: {type(e).__name__}: {e}")
+                else:
+                    self._warned.discard((guild.id, "stats"))
+            await asyncio.sleep(self.dcfg.stats_interval)
+
+    async def _update_stats(self, guild: discord.Guild) -> None:
+        members, online = guild.member_count, None
+        try:                                                      # liczba online bez uprzywilejowanych intentów
+            full = await self.fetch_guild(guild.id, with_counts=True)
+            online = full.approximate_presence_count
+            members = full.approximate_member_count or members
+        except discord.HTTPException as e:
+            self.mirror.quiet(f"[{guild.name}] nie udało się pobrać liczby online: {e}")
+        values = compute_values(members, online, guild.premium_subscription_count, self.facts)
+        await self.stats.update(guild, values)
+
+    def _warn_once(self, key: tuple, msg: str) -> None:
+        """Ostrzeżenie o konfiguracji raz (nie co cykl), do czasu aż problem zniknie."""
+        if key not in self._warned:
+            self._warned.add(key)
+            self.log(msg)
+
     async def _process(self, guild: discord.Guild, pages, releases) -> None:
         d = self.dcfg
+        # (nazwa, kategoria, kanał, id, akcja, wymagane uprawnienia)
+        base = ("view_channel", "send_messages", "embed_links", "read_message_history")
         jobs = (
-            ("powitanie", d.docs_channel, d.docs_channel_id,
-             lambda ch: ensure_welcome(ch, self.user, pages, self.log)),
-            ("ogłoszenia", d.announce_channel, d.announce_channel_id,
-             lambda ch: announce_releases(ch, self.user, releases, d.role_id, d.lang, self.log)),
+            ("powitanie", d.category, d.docs_channel, d.docs_channel_id,
+             lambda ch: ensure_welcome(ch, self.user, pages, self.log), base),
+            ("ogłoszenia", d.category, d.announce_channel, d.announce_channel_id,
+             lambda ch: announce_releases(ch, self.user, releases, d.role_id, d.lang, self.log), base),
+            ("regulamin", d.category, d.rules_channel, d.rules_channel_id,
+             lambda ch: ensure_rules(ch, self.user, d, self.mirror.quiet), base),
+            ("wymagania partnerstw", d.partner_category, d.partner_req_channel, d.partner_req_channel_id,
+             lambda ch: self.partners.ensure_requirements(ch, self.user), base),
+            ("panel partnerstw", d.partner_category, d.partner_create_channel, d.partner_create_channel_id,
+             lambda ch: self.partners.ensure_panel(ch, self.user), base),
         )
-        for what, name, cid, action in jobs:
-            ch = find_channel(guild, d.category, name, cid, self.log)
+        for what, category, name, cid, action, need in jobs:
+            nf_key, perm_key = (guild.id, what, "notfound"), (guild.id, what, "perms")
+            ch = find_channel(guild, category, name, cid, self.mirror.quiet)
             if ch is None:
                 have = ", ".join(f"#{c.name}" for c in guild.text_channels) or "brak"
-                self.log(f"[{guild.name}] nie znaleziono kanału '{name}' w kategorii '{d.category}' "
-                         f"({what}). Dostępne: {have}")
+                self._warn_once(nf_key, f"[{guild.name}] nie znaleziono kanału '{name}' w kategorii '{category}' "
+                                        f"({what}). Dostępne: {have}")
                 continue
-            missing = missing_permissions(ch, guild.me)
+            self._warned.discard(nf_key)
+            missing = missing_permissions(ch, guild.me, need)
             if missing:
-                self.log(f"[{guild.name}] #{ch.name}: brak uprawnień: {', '.join(missing)} ({what} pominięte)")
+                self._warn_once(perm_key, f"[{guild.name}] #{ch.name}: brak uprawnień: {', '.join(missing)} "
+                                          f"({what} pominięte)")
                 continue
+            self._warned.discard(perm_key)
             try:
                 result = await action(ch)
-                if what == "powitanie":
-                    self.log(f"[{guild.name}] #{ch.name}: {result}")
             except discord.HTTPException as e:
                 self.log(f"[{guild.name}] #{ch.name}: błąd Discorda przy '{what}': {e}")
+                continue
+            if isinstance(result, str):                           # 'aktualne' tylko w konsoli, zmiany także w kanale logów
+                (self.mirror.quiet if result.endswith(("aktualne", "aktualny")) else self.log)(
+                    f"[{guild.name}] #{ch.name}: {result}")
+        self._check_ticket_setup(guild)
+
+    def _check_ticket_setup(self, guild: discord.Guild) -> None:
+        """Ostrzeżenie (raz), gdy bot nie utworzy ticketów: brak kategorii lub uprawnień."""
+        cat = self.partners.category(guild)
+        key = (guild.id, "ticket-setup")
+        if cat is None:
+            self._warn_once(key, f"[{guild.name}] UWAGA: brak kategorii '{self.dcfg.partner_category}' - "
+                                 f"tickety partnerstw nie będą powstawać")
+            return
+        miss = missing_permissions(cat, guild.me, ("view_channel", "manage_channels", "send_messages",
+                                                   "embed_links", "read_message_history", "attach_files"))
+        if miss:
+            self._warn_once(key, f"[{guild.name}] UWAGA: w kategorii '{cat.name}' botowi brakuje: "
+                                 f"{', '.join(miss)} - tickety partnerstw mogą się nie utworzyć")
+        else:
+            self._warned.discard(key)
 
 
 def run(core, cfg, token: str) -> int:
     dcfg = DiscordConfig.from_env()
+    mirror = LogMirror(core.log)
+    core.log = mirror.log          # od teraz także logi z main.py (synchronizacja) trafiają do #manager-logs
     core.log(f"Discord: kategoria '{dcfg.category}', kanały #{dcfg.docs_channel} i #{dcfg.announce_channel}, "
              f"język {dcfg.lang}, sprawdzanie co {dcfg.check_interval}s")
+    core.log(f"Regulamin: #{dcfg.rules_channel} · statystyki: kategoria '{dcfg.info_category}', "
+             f"odświeżanie co {dcfg.stats_interval}s")
+    core.log(f"Partnerstwa: kategoria '{dcfg.partner_category}', kanały #{dcfg.partner_req_channel} i "
+             f"#{dcfg.partner_create_channel}, rola '{dcfg.partner_role}' · logi: '{dcfg.log_category}' / "
+             f"#{dcfg.log_channel}")
     stop = threading.Event()
     delay = 15
 
     while not stop.is_set():
-        client = Manager(core, cfg, dcfg)
+        client = Manager(core, cfg, dcfg, mirror)
 
         async def runner() -> None:
             loop = asyncio.get_running_loop()
