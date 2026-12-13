@@ -1,14 +1,3 @@
-"""Konwersja źródeł strony HackerOS (.hcs) -> Markdown.
-
-Strona HackerOS jest renderowana przez JS (HTML wstrzykiwany z app.js), więc
-zwykły scraping opublikowanego HTML-a zwraca pusty szkielet. Dlatego bot czyta
-źródła z repozytorium GitHub i sam składa dokumentację:
-
-  * cmd/pages/**/*.hcs        - stała PAGE_BODY (gotowy HTML strony),
-  * cmd/data/docs_t.hcs       - tekst głównej dokumentacji (mkobj, wiele języków),
-  * cmd/data/docs_html.hcs    - sekcje "Narzędzia" i "Języki" głównej dokumentacji,
-  * cmd/data/hsharp_sections.hcs - sekcje dokumentacji H#.
-"""
 from __future__ import annotations
 
 import argparse
