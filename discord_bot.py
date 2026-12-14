@@ -357,7 +357,7 @@ class Manager(discord.Client):
     def __init__(self, core, cfg, dcfg: DiscordConfig, mirror: LogMirror):
         intents = discord.Intents.default()
         intents.message_content = dcfg.message_content            # czat AI czyta wiadomości (intent uprzywilejowany)
-        super().__init__(intents=intents, activity=discord.Game(f"HackerOS Manager v{VERSION}"))
+        super().__init__(intents=intents, activity=discord.Game("HackerOS"))
         self.core, self.cfg, self.dcfg, self.mirror = core, cfg, dcfg, mirror
         self.log = mirror.log                                     # konsola + #manager-logs
         self.partners = PartnershipService(self, dcfg, self.log, self.mirror.quiet)
