@@ -310,7 +310,7 @@ class LoginTests(unittest.TestCase):
 
 class VersionTests(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(VERSION, "0.2.0")
+        self.assertEqual(VERSION, "0.2.1")
 
 
 if __name__ == "__main__":
@@ -380,3 +380,23 @@ class LoginChatTests(_Base):
 for _n in [n for n in dir(_Base) if n.startswith("test_")]:     # dziedziczymy tylko fixture, nie testy bazowe
     setattr(LoginChatTests, _n, None) if not _n.startswith("test_not_logged") and _n not in (
         "test_logged_in_uses_own_provider_client", "test_blocked_user_denied") else None
+
+
+class ClientShadowTests(unittest.TestCase):
+    """Regresja 0.2.1: atrybut bota nie może zasłaniać pola/metody discord.Client
+    (np. `self.login` zasłaniało `Client.login()` → "'LoginService' object is not callable")."""
+
+    def test_no_attribute_shadows_discord_client(self):
+        import ast
+        src = (Path(__file__).resolve().parent.parent / "discord_bot.py").read_text(encoding="utf-8")
+        cls = next(n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.ClassDef) and n.name == "Manager")
+        assigned = {t.attr for n in ast.walk(cls) if isinstance(n, (ast.Assign, ast.AnnAssign))
+                    for t in (n.targets if isinstance(n, ast.Assign) else [n.target])
+                    if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self"}
+        clash = sorted(a for a in assigned if hasattr(discord.Client, a))
+        self.assertEqual(clash, [], f"atrybuty zasłaniają discord.Client: {clash}")
+
+    def test_login_is_still_client_method(self):
+        import discord_bot
+        self.assertTrue(callable(discord_bot.Manager.login))
+        self.assertTrue(hasattr(discord_bot.Manager, "start"))
