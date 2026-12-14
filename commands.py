@@ -278,7 +278,7 @@ def register_commands(bot) -> app_commands.CommandTree:
 
     @ai.command(name="login", description="Zaloguj się do AI: Claude, ChatGPT, Gemini i inni")
     async def ai_login(i: discord.Interaction) -> None:
-        await bot.login.start(i)
+        await bot.login_svc.start(i)
 
     @ai.command(name="logout", description="Usuń swój klucz API z bota")
     async def ai_logout(i: discord.Interaction) -> None:
