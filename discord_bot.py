@@ -372,10 +372,10 @@ class Manager(discord.Client):
         data_dir = Path(os.environ.get("HOS_DATA_DIR", "").strip() or "data")
         self.accounts = AccountStore.open(data_dir, os.environ.get("HOS_SECRET_KEY", "").strip(), self.mirror.quiet)
         self.modstore = ModStore(data_dir, self.mirror.quiet)
-        self.login = LoginService(self.accounts, self.log)
+        self.login_svc = LoginService(self.accounts, self.log)   # NIE "login": to metoda discord.Client
         self.cmd_state = JsonStore(data_dir / "commands.json", lambda: {"guilds": {}}, self.mirror.quiet)
         self.chat = ChatService(self, dcfg, self.ai_cfg, self.knowledge, self.log, self.mirror.quiet,
-                                lambda: self.facts, self.accounts, self.modstore, self.login)
+                                lambda: self.facts, self.accounts, self.modstore, self.login_svc)
         self.started_at = time.time()
         self.releases: list = []                                  # [(wersja, embed)] od najnowszego
         self._wake = asyncio.Event()
@@ -388,7 +388,7 @@ class Manager(discord.Client):
         # widoki trwałe: przyciski działają także na wiadomościach sprzed restartu
         self.add_view(PanelView(self.partners))
         self.add_view(TicketView(self.partners))
-        self.add_view(LoginPromptView(self.login))
+        self.add_view(LoginPromptView(self.login_svc))
         self._runner = asyncio.create_task(self._loop())
         self._log_task = asyncio.create_task(self._log_loop())
         self._stats_task = asyncio.create_task(self._stats_loop())
