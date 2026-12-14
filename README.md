@@ -1,4 +1,4 @@
-# HackerOS-Manager
+# HackerOS-Manager `v0.2.0`
 
 Bot Discord + generator dokumentacji HackerOS. Dwie części działają w jednym procesie
 (`python main.py`):
@@ -7,7 +7,8 @@ Bot Discord + generator dokumentacji HackerOS. Dwie części działają w jednym
    wydaniach na kanale `#announcements` (oba w kategorii `welcome`), **system partnerstw**
    (wymagania + tickety, kategoria `place for partnerships`), **regulamin** na `#rules`, **kanały głosowe ze
    statystykami** (kategoria `information`) i **logi bota** w prywatnym kanale
-   `#manager-logs` (kategoria `administration room`).
+   `#manager-logs` (kategoria `administration room`) oraz **czat AI**: pomoc techniczna HackerOS/Debian
+   na `#support` i rozmowa o systemie na `#talk-about-hackeros` (kategoria `hackeros - linux`).
 2. **Generator dokumentacji** - zamienia źródła strony na pliki Markdown w `output/`.
 
 Bez tokena Discorda bot **nie pojawi się online** - działa wtedy tylko generator
@@ -20,16 +21,20 @@ Bez tokena Discorda bot **nie pojawi się online** - działa wtedy tylko generat
 1. [Discord Developer Portal](https://discord.com/developers/applications) → *New Application* →
    zakładka **Bot** → *Reset Token* i skopiuj token. Intenty uprzywilejowane **nie są potrzebne**.
 2. Zaproś bota: **OAuth2 → URL Generator**, scope `bot`, uprawnienia: *View Channels*,
-   *Send Messages*, *Embed Links*, *Read Message History*, *Attach Files*, *Connect* oraz **Manage Channels**
+   *Send Messages*, *Embed Links*, *Read Message History*, *Attach Files*, *Connect*, *Create Public Threads*, *Send Messages in Threads* oraz **Manage Channels**
    (tworzenie i usuwanie ticketów partnerstw oraz kanałów statystyk). Otwórz wygenerowany link i wybierz serwer.
 3. Daj botowi dostęp do kanałów `#hackeros`, `#announcements`, `#partnership-requirements`,
    `#create-partnership`, `#rules` i `#manager-logs` (jeśli kategorie mają własne uprawnienia).
    W kategorii `information` bot potrzebuje *Manage Channels*, *View Channel* i *Connect*. W kategorii
    `place for partnerships` bot potrzebuje dodatkowo *Manage Channels*, a kanał `#manager-logs`
    w `administration room` powinien być widoczny tylko dla administracji **i bota**.
-4. Wpisz token na serwerze (nie w repozytorium!): skopiuj `.env.example` jako `.env` i ustaw
+4. **Czat AI** wymaga dwóch rzeczy: (a) w zakładce **Bot** włącz *Privileged Gateway Intents →
+   MESSAGE CONTENT INTENT* (bez tego bot odpowiada tylko na wzmianki `@HackerOS Manager`, o czym
+   ostrzeże w logu), (b) klucza API Anthropic w `ANTHROPIC_API_KEY` (panel hostingu → Startup albo `.env`).
+   Bez klucza reszta bota działa, a czat odpisuje, że AI nie jest skonfigurowane.
+5. Wpisz token na serwerze (nie w repozytorium!): skopiuj `.env.example` jako `.env` i ustaw
    `DISCORD_TOKEN=...` albo wpisz sam token do pliku `.discord_token`. Oba pliki są w `.gitignore`.
-5. Zrestartuj serwer. W logu zobaczysz `Discord: zalogowano jako ...`.
+6. Zrestartuj serwer. W logu zobaczysz `Discord: zalogowano jako ...`.
 
 Gdy bot nie znajdzie kanału lub brakuje mu uprawnień, wypisuje w logu dokładnie co (i listę
 kanałów, które widzi), zamiast zawieść po cichu.
@@ -41,6 +46,23 @@ kanałów, które widzi), zamiast zawieść po cichu.
 - **`#announcements`** - przy nowym wpisie w `releases_t.hcs` publikuje ogłoszenie (wersja, daty,
   changelog). Na pustym kanale ogłasza tylko najnowsze wydanie, bez zalewania historią.
   Opcjonalnie pinguje rolę (`DC_ANNOUNCE_ROLE_ID`).
+- **`#support`** (kategoria `hackeros - linux`) - pomoc techniczna skrojona pod HackerOS/Debian. Każda nowa
+  wiadomość otwiera **wątek**, w którym bot prowadzi rozmowę: dopytuje o edycję, wersję, `uname -a`, logi,
+  proponuje kroki naprawy od najbezpieczniejszych i ostrzega przed ryzykownymi komendami. Historią rozmowy jest
+  historia wątku, więc działa po restarcie. W wątku bot odpowiada autorowi pytania (inni muszą oznaczyć bota).
+  Pliki `.log`/`.txt` dołączone do wiadomości są czytane (początek i koniec dużych logów). Odpowiedzi dostają
+  przypomnienie, że pochodzą od AI. Bez uprawnień do wątków bot odpowiada w kanale (reply).
+- **`#talk-about-hackeros`** - luźna rozmowa o systemie. Domyślnie bot odpowiada na wzmiankę lub na odpowiedź
+  (reply) do jego wiadomości; `DC_TALK_MODE=all` = odpowiada na każdą wiadomość.
+- **Skąd bot zna HackerOS i H#** - nic nie jest zaszyte w kodzie. Źródła: (1) dokumentacja Markdown generowana
+  ze strony projektu (m.in. `h-sharp/docs`, `tools-docs/*`), wybierane fragmenty pasujące do pytania,
+  (2) **GitHub na żywo**: dla H# repo `HackerOS-Linux-System/H-Sharp` - najnowsze wydanie (tag, data, notatki),
+  README, struktura repo (moduły `std/`), `docs/` i przykłady, cache 1 h i odświeżanie w tle. Prośba o
+  „poradnik / składnię H#” uruchamia tryb **długiego poradnika** (większy limit odpowiedzi, odpowiedź >5 wiadomości
+  trafia jako plik `.md`) zbudowanego wyłącznie ze źródeł z podaną wersją z GitHuba. Gdy źródła czegoś nie
+  zawierają, bot mówi to wprost zamiast zgadywać. Inne repo można dodać w `HOS_AI_REPOS`.
+- **Ochrona przed nadużyciami** - limit wiadomości na użytkownika (domyślnie 20/h, odstęp 3 s), maks. 3 zapytania
+  do AI naraz, brak pingów w odpowiedziach, treść rozmów **nie** trafia do `#manager-logs` (tylko ID, tokeny, czas).
 - **`#rules`** (kategoria `welcome`) - regulamin serwera (po angielsku), utrzymywany przez bota. Gdy
   zmienisz tekst w `rules.py` albo ktoś zmieni/usunie wiadomość bota, przy najbliższym cyklu bot przywraca
   właściwą treść. Link do strony budowany jest z `HOS_SITE_URL`, a nazwa `#partnership-requirements` w pkt 3
@@ -127,10 +149,39 @@ Zmienne środowiskowe (panel hostingu → Startup) lub opcje wiersza poleceń.
 | `HOS_HTTP_TIMEOUT`  | -             | `30`                                     | timeout HTTP w sekundach                         |
 
 Zmienne bota Discord (`DISCORD_TOKEN`, `DC_*`, `HOS_DISCORD_LANG`, `HOS_SITE_URL`) -
-pełna lista w `.env.example`. Nazwy kategorii, kanałów i roli partnerstw/logów można zmienić zmiennymi
+pełna lista w `.env.example`. Czat AI: `ANTHROPIC_API_KEY`, `HOS_AI_MODEL`, `HOS_AI_*`, `DC_SUPPORT_*`,
+`DC_TALK_*`, `DC_MESSAGE_CONTENT`. Nazwy kategorii, kanałów i roli partnerstw/logów można zmienić zmiennymi
 `DC_PARTNER_*`, `DC_LOG_*`, `DC_RULES_*` i `DC_INFO_CATEGORY` / `DC_STATS_INTERVAL` (albo podać ID). Wiersz `--once` uruchamia tylko generator (bez Discorda).
 
 Token nigdy nie trafia do repozytorium - ustaw go tylko w panelu.
+
+## Logowanie do AI i komendy (v0.2)
+
+**Logowanie.** Gdy ktoś napisze do bota na `#support` / `#talk-about-hackeros`, a nie jest zalogowany, dostaje
+wiadomość z przyciskiem *Zaloguj do AI* (to samo robi `/ai login`): wybiera dostawcę (Claude, ChatGPT, Gemini,
+Mistral, DeepSeek, Grok, Groq, OpenRouter), wkleja swój klucz API (okno modalne, widoczne tylko dla niego) i,
+opcjonalnie, model. Bot sprawdza klucz testowym zapytaniem i zapisuje go **zaszyfrowanego** (Fernet) w `data/`.
+
+Dlaczego klucz API, a nie login i hasło? Gemini, ChatGPT i Claude.ai nie udostępniają botom logowania kontem
+(brak OAuth dla aplikacji trzecich), a przyjmowanie haseł byłoby niebezpieczne. Klucz API jest oficjalną drogą,
+daje się ograniczyć limitem wydatków u dostawcy i cofnąć jednym kliknięciem (`/ai logout` albo unieważnienie u dostawcy).
+Darmowe klucze mają m.in. Google AI Studio (Gemini), Groq i OpenRouter. Klucz nigdy nie trafia do logów ani na kanały.
+
+Klucz szyfrujący: zmienna `HOS_SECRET_KEY` albo automatycznie `data/secret.key` (chmod 600). Na hostingu z
+nietrwałym dyskiem ustaw `HOS_SECRET_KEY` i `HOS_DATA_DIR` na dysk trwały, inaczej użytkownicy zalogują się ponownie po redeployu.
+`HOS_AI_REQUIRE_LOGIN=0` pozwala używać klucza serwera (`ANTHROPIC_API_KEY`) dla niezalogowanych.
+
+**Komendy** (zaproś bota z zakresem `applications.commands`; do moderacji potrzebne uprawnienia Moderate Members,
+Kick, Ban, Manage Messages, Manage Channels, a rola bota musi być wyżej niż moderowani):
+
+| Grupa | Komendy |
+|---|---|
+| Wszyscy | `/help` `/ping` `/about` `/serverinfo` `/userinfo` `/avatar` `/stats` `/release` `/hsharp` `/docs` `/rules` `/partnership` `/report` |
+| `/ai` | `login` `logout` `status` `model` `models` `providers` |
+| `/mod` | `warn` `warnings` `delwarn` `clearwarnings` `timeout` `untimeout` `kick` `ban` `unban` `purge` `slowmode` `lock` `unlock` |
+| `/admin` | `status` `config` `refresh` `resync` `say` `aiblock` `aiunblock` `ailogout` `aiusers` `avatar` `banner` |
+
+Każda akcja moderacyjna trafia do `#manager-logs`. Ostrzeżenia i blokady AI są trwałe (`data/moderation.json`).
 
 ## Testy
 
@@ -141,3 +192,8 @@ python -m unittest discover -s tests -v
 Testy działają na atrapach Discorda (bez tokena i bez internetu): wymagania, regulamin, panel, formularz
 i tickety, uprawnienia zamykania, kanały statystyk (tworzenie, zmiana nazw, brak zbędnych wywołań API)
 i mirror logów (wsady, bufor, ponawianie po błędzie).
+
+## Wersje
+
+Aktualna wersja: **0.2.0** (`python main.py --version`, widoczna w logu startowym i w statusie bota na Discordzie).
+Historia zmian: [CHANGELOG.md](CHANGELOG.md). Nowa zależność od v0.2: `cryptography` (szyfrowanie kluczy AI użytkowników).
