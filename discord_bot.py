@@ -17,8 +17,19 @@ from dc_common import (BRAND_COLOR, HISTORY_LIMIT, MARK, chunk_lines, clip, find
                        missing_permissions, norm)
 from manager_logs import LogMirror
 from partnerships import PartnershipService, PanelView, TicketView
+from ai import AIConfig
+from chat import ChatService
+from ai_accounts import AccountStore
+from ai_login import LoginPromptView, LoginService
+from commands import register_commands
+from modstore import ModStore
+from storage import JsonStore
+from pathlib import Path
+from discord import app_commands
+from knowledge import Knowledge, KnowledgeConfig
 from rules import ensure_rules
 from stats import StatsService, compute_values
+from version import VERSION
 
 RELEASE_MARK = f"{MARK} · release"
 WELCOME_RE = re.compile(rf"{re.escape(MARK)} · welcome (\d+)/(\d+) · ([0-9a-f]{{6}})")
@@ -75,6 +86,14 @@ class DiscordConfig:
     lang: str = "pl"
     site_url: str = "https://hackeros-linux-system.github.io/HackerOS-Website"
     check_interval: int = 900           # co ile sekund sprawdzać wydania i powitanie
+    # czat AI (kategoria `hackeros - linux`)
+    support_category: str = "hackeros - linux"
+    support_channel: str = "support"
+    support_channel_id: int = 0
+    talk_channel: str = "talk-about-hackeros"
+    talk_channel_id: int = 0
+    talk_mode: str = "mention"          # mention = tylko wzmianka/reply do bota, all = każda wiadomość
+    message_content: bool = True        # uprzywilejowany intent; bez niego bot reaguje tylko na wzmianki
     # regulamin (kategoria `welcome`)
     rules_channel: str = "rules"
     rules_channel_id: int = 0
@@ -108,6 +127,13 @@ class DiscordConfig:
             lang=env("HOS_DISCORD_LANG", "pl"),
             site_url=env("HOS_SITE_URL", cls.site_url).rstrip("/"),
             check_interval=max(60, _int("DC_INTERVAL") or 900),
+            support_category=env("DC_SUPPORT_CATEGORY", "hackeros - linux"),
+            support_channel=env("DC_SUPPORT_CHANNEL", "support"),
+            support_channel_id=_int("DC_SUPPORT_CHANNEL_ID"),
+            talk_channel=env("DC_TALK_CHANNEL", "talk-about-hackeros"),
+            talk_channel_id=_int("DC_TALK_CHANNEL_ID"),
+            talk_mode="all" if env("DC_TALK_MODE", "mention").strip().lower() == "all" else "mention",
+            message_content=env("DC_MESSAGE_CONTENT", "1").strip().lower() not in {"0", "false", "no"},
             rules_channel=env("DC_RULES_CHANNEL", "rules"),
             rules_channel_id=_int("DC_RULES_CHANNEL_ID"),
             info_category=env("DC_INFO_CATEGORY", "information"),
@@ -235,7 +261,9 @@ def build_facts(core, docs_hcs: str, manifest_docs: dict, releases: list[tuple[s
     try:
         _, data = pick_lang(core.parse_mkobj(docs_hcs), dcfg.lang, "content")
         ed = (data.get("content") or {}).get("editions") or {}
-        facts["editions"] = sum(1 for key in EDITION_NAMES if isinstance(ed.get(key), str))
+        present = [label for key, label in EDITION_NAMES.items() if isinstance(ed.get(key), str)]
+        facts["editions"] = len(present)
+        facts["edition_names"] = present
     except Exception:                                             # noqa: BLE001  (brak edycji nie psuje reszty)
         pass
     return facts
@@ -327,7 +355,9 @@ class Manager(discord.Client):
     LOG_FLUSH_EVERY = 5                 # sekundy między wysyłkami logów do #manager-logs
 
     def __init__(self, core, cfg, dcfg: DiscordConfig, mirror: LogMirror):
-        super().__init__(intents=discord.Intents.default(), activity=discord.Game("HackerOS"))
+        intents = discord.Intents.default()
+        intents.message_content = dcfg.message_content            # czat AI czyta wiadomości (intent uprzywilejowany)
+        super().__init__(intents=intents, activity=discord.Game(f"HackerOS Manager v{VERSION}"))
         self.core, self.cfg, self.dcfg, self.mirror = core, cfg, dcfg, mirror
         self.log = mirror.log                                     # konsola + #manager-logs
         self.partners = PartnershipService(self, dcfg, self.log, self.mirror.quiet)
@@ -336,19 +366,97 @@ class Manager(discord.Client):
         self._stats_task: asyncio.Task | None = None
         self.stats = StatsService(dcfg, self.log, self.mirror.quiet)
         self.facts: dict | None = None                            # wypełniane w _loop (fakty o systemie)
+        self.ai_cfg = AIConfig.from_env()
+        self.knowledge = Knowledge(KnowledgeConfig.from_env(dcfg.lang), cfg.output, core._http_get,
+                                   cfg.token, self.mirror.quiet)
+        data_dir = Path(os.environ.get("HOS_DATA_DIR", "").strip() or "data")
+        self.accounts = AccountStore.open(data_dir, os.environ.get("HOS_SECRET_KEY", "").strip(), self.mirror.quiet)
+        self.modstore = ModStore(data_dir, self.mirror.quiet)
+        self.login = LoginService(self.accounts, self.log)
+        self.cmd_state = JsonStore(data_dir / "commands.json", lambda: {"guilds": {}}, self.mirror.quiet)
+        self.chat = ChatService(self, dcfg, self.ai_cfg, self.knowledge, self.log, self.mirror.quiet,
+                                lambda: self.facts, self.accounts, self.modstore, self.login)
+        self.started_at = time.time()
+        self.releases: list = []                                  # [(wersja, embed)] od najnowszego
+        self._wake = asyncio.Event()
+        self._force_sync = False
+        self.tree: app_commands.CommandTree = register_commands(self)
+        self._knowledge_task: asyncio.Task | None = None
         self._warned: set[tuple] = set()
 
     async def setup_hook(self) -> None:
         # widoki trwałe: przyciski działają także na wiadomościach sprzed restartu
         self.add_view(PanelView(self.partners))
         self.add_view(TicketView(self.partners))
+        self.add_view(LoginPromptView(self.login))
         self._runner = asyncio.create_task(self._loop())
         self._log_task = asyncio.create_task(self._log_loop())
         self._stats_task = asyncio.create_task(self._stats_loop())
+        self._knowledge_task = asyncio.create_task(self._knowledge_loop())
+
+    async def on_message(self, message: discord.Message) -> None:
+        try:
+            await self.chat.handle(message)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                                    # noqa: BLE001  (jedna wiadomość nie zatrzyma bota)
+            self.log(f"BŁĄD czatu: {type(e).__name__}: {e}")
+
+    async def _knowledge_loop(self) -> None:
+        """Rozgrzewa cache GitHuba (np. najnowszy H#) i odświeża go co `cache_ttl`."""
+        await self.wait_until_ready()
+        while not self.is_closed():
+            try:
+                await asyncio.to_thread(self.knowledge.refresh_github)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:                                # noqa: BLE001
+                self.mirror.quiet(f"wiedza GitHub: błąd odświeżania: {type(e).__name__}: {e}")
+            await asyncio.sleep(self.knowledge.cfg.cache_ttl)
 
     async def on_ready(self) -> None:
         names = ", ".join(g.name for g in self.guilds) or "(brak serwerów - zaproś bota!)"
-        self.log(f"Discord: zalogowano jako {self.user} · serwery: {names}")
+        self.log(f"Discord: zalogowano jako {self.user} · HackerOS-Manager v{VERSION} · serwery: {names}")
+        if not self.accounts.available:
+            self._warn_once(("accounts",), "UWAGA: logowanie do AI własnym kluczem jest niedostępne - "
+                            f"{self.accounts.box.error or 'brak biblioteki cryptography (pip install cryptography)'}")
+        for guild in self._guilds():
+            await self.sync_commands(guild)
+
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        self.log(f"Discord: dołączono do serwera {guild.name}")
+        self._wake.set()
+        await self.sync_commands(guild)
+
+    # ----- komendy slash -----
+
+    async def sync_commands(self, guild: discord.Guild, force: bool = False) -> bool:
+        """Rejestruje komendy na serwerze (natychmiast, bez godzinnego cache globalnych).
+        Pomija wywołanie API, gdy definicje się nie zmieniły (Discord limituje tworzenie komend)."""
+        try:
+            self.tree.copy_global_to(guild=guild)
+            digest = hashlib.sha1(json.dumps([c.to_dict(self.tree) for c in self.tree.get_commands(guild=guild)],
+                                             sort_keys=True).encode()).hexdigest()
+            if not force and self.cmd_state.read()["guilds"].get(str(guild.id)) == digest:
+                return True
+            synced = await self.tree.sync(guild=guild)
+            with self.cmd_state.edit() as st:
+                st["guilds"][str(guild.id)] = digest
+            self.log(f"[{guild.name}] zarejestrowano komendy slash: {len(synced)}")
+            return True
+        except discord.Forbidden:
+            self._warn_once((guild.id, "cmds"), f"[{guild.name}] brak zgody na komendy slash - zaproś bota ponownie "
+                            "z zakresem 'applications.commands' (OAuth2 → URL Generator)")
+        except Exception as e:                                    # noqa: BLE001
+            self.log(f"[{guild.name}] BŁĄD rejestracji komend: {type(e).__name__}: {e}")
+        return False
+
+    def trigger_refresh(self) -> None:
+        self._force_sync = True
+        self._wake.set()
+
+    def log_channels(self) -> list[discord.TextChannel]:
+        return self._log_channels()
 
     async def close(self) -> None:
         if self.is_closed():
@@ -423,17 +531,23 @@ class Manager(discord.Client):
         last_sync = 0.0
         while not self.is_closed():
             try:
-                if not last_sync or time.monotonic() - last_sync >= self.cfg.interval:
+                if not last_sync or self._force_sync or time.monotonic() - last_sync >= self.cfg.interval:
+                    self._force_sync = False
                     await asyncio.to_thread(self._sync_docs)
                     last_sync = time.monotonic()
                 pages, releases, self.facts = await asyncio.to_thread(self._load)
+                self.releases = releases
                 for guild in self._guilds():
                     await self._process(guild, pages, releases)
             except asyncio.CancelledError:
                 raise
             except Exception as e:                                # noqa: BLE001
                 self.log(f"BŁĄD cyklu: {type(e).__name__}: {e}")
-            await asyncio.sleep(self.dcfg.check_interval)
+            self._wake.clear()
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=self.dcfg.check_interval)
+            except asyncio.TimeoutError:
+                pass
 
     # ----- statystyki (kanały głosowe) -----
 
@@ -454,7 +568,12 @@ class Manager(discord.Client):
                     self._warned.discard((guild.id, "stats"))
             await asyncio.sleep(self.dcfg.stats_interval)
 
-    async def _update_stats(self, guild: discord.Guild) -> None:
+    async def update_stats(self, guild: discord.Guild) -> None:
+        await self.stats.update(guild, await self.collect_stats(guild))
+
+    _update_stats = update_stats
+
+    async def collect_stats(self, guild: discord.Guild) -> dict[str, str]:
         members, online = guild.member_count, None
         try:                                                      # liczba online bez uprzywilejowanych intentów
             full = await self.fetch_guild(guild.id, with_counts=True)
@@ -462,8 +581,7 @@ class Manager(discord.Client):
             members = full.approximate_member_count or members
         except discord.HTTPException as e:
             self.mirror.quiet(f"[{guild.name}] nie udało się pobrać liczby online: {e}")
-        values = compute_values(members, online, guild.premium_subscription_count, self.facts)
-        await self.stats.update(guild, values)
+        return compute_values(members, online, guild.premium_subscription_count, self.facts)
 
     def _warn_once(self, key: tuple, msg: str) -> None:
         """Ostrzeżenie o konfiguracji raz (nie co cykl), do czasu aż problem zniknie."""
@@ -511,6 +629,32 @@ class Manager(discord.Client):
                 (self.mirror.quiet if result.endswith(("aktualne", "aktualny")) else self.log)(
                     f"[{guild.name}] #{ch.name}: {result}")
         self._check_ticket_setup(guild)
+        self._check_chat_setup(guild)
+
+    def _check_chat_setup(self, guild: discord.Guild) -> None:
+        """Ostrzeżenia (raz) o konfiguracji czatu AI: kanały, uprawnienia, klucz API."""
+        d = self.dcfg
+        if not self.ai_cfg.enabled:
+            self._warn_once((guild.id, "ai-key"), "UWAGA: brak ANTHROPIC_API_KEY - czat AI na #support i "
+                            f"#{d.talk_channel} jest wyłączony (bot odpisze, że AI nie jest skonfigurowane)")
+        else:
+            self._warned.discard((guild.id, "ai-key"))
+        needs = {"support": ("view_channel", "send_messages", "read_message_history", "create_public_threads",
+                             "send_messages_in_threads"),
+                 "talk": ("view_channel", "send_messages", "read_message_history")}
+        for kind, need in needs.items():
+            ch = self.chat._channel(guild, kind)
+            key = (guild.id, "chat", kind)
+            if ch is None:
+                name = d.support_channel if kind == "support" else d.talk_channel
+                self._warn_once(key, f"[{guild.name}] nie znaleziono kanału '{name}' w kategorii "
+                                     f"'{d.support_category}' (czat AI)")
+                continue
+            miss = missing_permissions(ch, guild.me, need)
+            if miss:
+                self._warn_once(key, f"[{guild.name}] #{ch.name}: botowi brakuje: {', '.join(miss)} (czat AI)")
+            else:
+                self._warned.discard(key)
 
     def _check_ticket_setup(self, guild: discord.Guild) -> None:
         """Ostrzeżenie (raz), gdy bot nie utworzy ticketów: brak kategorii lub uprawnień."""
@@ -533,8 +677,10 @@ def run(core, cfg, token: str) -> int:
     dcfg = DiscordConfig.from_env()
     mirror = LogMirror(core.log)
     core.log = mirror.log          # od teraz także logi z main.py (synchronizacja) trafiają do #manager-logs
-    core.log(f"Discord: kategoria '{dcfg.category}', kanały #{dcfg.docs_channel} i #{dcfg.announce_channel}, "
+    core.log(f"HackerOS-Manager v{VERSION} · Discord: kategoria '{dcfg.category}', kanały #{dcfg.docs_channel} i #{dcfg.announce_channel}, "
              f"język {dcfg.lang}, sprawdzanie co {dcfg.check_interval}s")
+    core.log(f"Czat AI: kategoria '{dcfg.support_category}', kanały #{dcfg.support_channel} i #{dcfg.talk_channel} "
+             f"(tryb rozmowy: {dcfg.talk_mode}), model {AIConfig.from_env().model}")
     core.log(f"Regulamin: #{dcfg.rules_channel} · statystyki: kategoria '{dcfg.info_category}', "
              f"odświeżanie co {dcfg.stats_interval}s")
     core.log(f"Partnerstwa: kategoria '{dcfg.partner_category}', kanały #{dcfg.partner_req_channel} i "
@@ -564,6 +710,14 @@ def run(core, cfg, token: str) -> int:
         try:
             asyncio.run(runner())
             break                                   # zamknięty normalnie (SIGTERM/SIGINT)
+        except discord.PrivilegedIntentsRequired:
+            if not dcfg.message_content:
+                core.log("BŁĄD: Discord odrzucił intenty bota - sprawdź ustawienia w Developer Portal")
+                return 1
+            dcfg.message_content = False                # tryb awaryjny: bot działa, ale czat tylko na wzmianki
+            core.log("UWAGA: włącz 'MESSAGE CONTENT INTENT' (Developer Portal -> Bot -> Privileged Gateway Intents). "
+                     "Do tego czasu czat AI odpowiada tylko na wzmianki bota (@HackerOS Manager).")
+            delay = 5
         except discord.LoginFailure:
             core.log("BŁĄD: Discord odrzucił token (DISCORD_TOKEN). Zresetuj token w Developer Portal i wpisz nowy.")
             return 1
