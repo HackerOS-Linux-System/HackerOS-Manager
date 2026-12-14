@@ -151,7 +151,7 @@ class FactsTests(unittest.TestCase):
         core.parse_mkobj.return_value = {"en": {"content": {"editions": {"official": "<p>x</p>", "hydra": "<p>y</p>",
                                                                           "releaseCycleP": "z"}}}}
         facts = B.build_facts(core, "src", {"a": {}, "b": {}}, [("v2", MagicMock()), ("v1", MagicMock())], B.DiscordConfig())
-        self.assertEqual(facts, {"docs": 2, "release": "v2", "editions": 2})
+        self.assertEqual(facts, {"docs": 2, "release": "v2", "editions": 2, "edition_names": ["Official", "Hydra"]})
 
     def test_build_facts_survives_bad_source(self):
         core = MagicMock()
