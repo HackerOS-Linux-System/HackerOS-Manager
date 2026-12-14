@@ -1,3 +1,4 @@
 beautifulsoup4>=4.12
 markdownify>=1.0
-discord.py>=2.4
+discord.py>=2.6
+cryptography>=42
