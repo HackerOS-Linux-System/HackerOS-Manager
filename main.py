@@ -22,6 +22,8 @@ from typing import Callable
 from bs4 import BeautifulSoup, NavigableString
 from markdownify import MarkdownConverter
 
+from version import VERSION
+
 CONVERTER_VERSION = "5"  # zmiana wymusza ponowne wygenerowanie wszystkich dokumentów
 
 PAGES_PREFIX = "cmd/pages/"
@@ -374,7 +376,7 @@ def discover(repo_paths: list[str], langs: list[str]) -> list[Spec]:
 
 DEFAULT_REPO = "HackerOS-Linux-System/HackerOS-Website"
 DEFAULT_LANGS = "pl,en,de,fr,es,it,ru,uk,zh,ja"   # języki bez treści w docs_t.hcs są pomijane
-USER_AGENT = "HackerOS-Manager/1.0 (+https://github.com/HackerOS-Linux-System)"
+USER_AGENT = f"HackerOS-Manager/{VERSION} (+https://github.com/HackerOS-Linux-System)"
 MANIFEST_NAME = "manifest.json"
 
 
@@ -743,6 +745,7 @@ def discord_token() -> str:
 def parse_args(argv: list[str] | None) -> Config:
     cfg = Config.from_env()
     ap = argparse.ArgumentParser(description="HackerOS-Manager: dokumentacja HackerOS (.hcs) -> Markdown")
+    ap.add_argument("--version", action="version", version=f"HackerOS-Manager {VERSION}")
     ap.add_argument("--once", action="store_true", help="jedna synchronizacja i wyjście")
     ap.add_argument("--force", action="store_true", help="wygeneruj wszystkie dokumenty od nowa")
     ap.add_argument("--local", metavar="DIR", help="użyj lokalnej kopii repo zamiast GitHuba")
@@ -766,7 +769,7 @@ def parse_args(argv: list[str] | None) -> Config:
 def main(argv: list[str] | None = None) -> int:
     load_dotenv()
     cfg = parse_args(argv)
-    log("HackerOS-Manager uruchomiony poprawnie")
+    log(f"HackerOS-Manager v{VERSION} uruchomiony poprawnie")
     log(f"źródło: {'lokalnie ' + cfg.local if cfg.local else cfg.repo + '@' + cfg.branch}"
         f" · wyjście: {cfg.output} · co {cfg.interval}s"
         f"{' · z tokenem GitHub' if cfg.token else ''}")
